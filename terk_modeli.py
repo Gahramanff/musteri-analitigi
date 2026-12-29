@@ -32,14 +32,18 @@ from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_s
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils.class_weight import compute_sample_weight
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.metrics import brier_score_loss
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rfm_analiz import oku, temizle   # aynı klasördeki betik
+from rfm_analiz import oku, temizle, iptal_eslestir   # aynı klasördeki betik
 
 warnings.filterwarnings("ignore")
 SEED = 42
 AKTIF_GUN = 365      # modellenen kitle: kesitten önceki 365 günde alışveriş yapmış müşteriler
 RES = {}
+SECILEN = "Lojistik Regresyon"   # 3. raporda seçilen model (GA ile başa baş, daha sade ve yorumlanabilir)
+_ONBELLEK = {}
 
 for f in fm.findSystemFonts():
     if "LiberationSerif" in f or "Times" in f:
@@ -63,35 +67,27 @@ def kaydet(fig, out, ad):
 
 
 # ---------- veri hazırlığı ----------
-def iptal_eslestir(ham):
-    """İptal faturası satırını (C...) aynı müşteri, ürün ve miktardaki, iptalden önceki en son satın alma satırıyla eşleştirir.
-    Eşleşen satın alma satırları gerçekleşmemiş satıştır; çıkarılmazsa müşteri değeri şişer (ör. 80.995 adetlik iptal edilmiş sipariş)."""
-    h = ham[ham["CustomerID"].notna()].copy()
-    c = h[h["Invoice"].str.startswith("C") & (h["Quantity"] < 0)][["CustomerID", "StockCode", "Quantity", "InvoiceDate"]].copy()
-    c["Quantity"] = -c["Quantity"]; c = c.rename(columns={"InvoiceDate": "iptal_tarihi"})
-    p = h[~h["Invoice"].str.startswith("C") & (h["Quantity"] > 0)][["CustomerID", "StockCode", "Quantity", "InvoiceDate"]].reset_index()
-    m = c.reset_index(names="cidx").merge(p, on=["CustomerID", "StockCode", "Quantity"])
-    m = m[m["InvoiceDate"] <= m["iptal_tarihi"]].sort_values("InvoiceDate")
-    m = m.groupby("cidx").tail(1)                                   # her iptal için en son satın alma
-    return m["index"].drop_duplicates().tolist()
-
-
 def hazirla(yol):
     ham = oku(yol)
     # iade bilgisi için iptal faturaları (temizlemeden ÖNCE ayrılır)
     iade = ham[ham["Invoice"].str.startswith("C") & ham["CustomerID"].notna()].copy()
     iade["CustomerID"] = iade["CustomerID"].astype(int)
     iade = iade.groupby(["CustomerID", "Invoice"]).agg(tarih=("InvoiceDate", "min")).reset_index()
-    df, _ = temizle(ham)
-    eslesen = iptal_eslestir(ham)
-    df = df.drop(index=eslesen, errors="ignore")
-    RES["eslesen_iptal_satiri"] = int(len(eslesen))
-    print("İptal faturasıyla eşleşen ve çıkarılan satın alma satırı:", len(eslesen))
+    df, log = temizle(ham)                 # iptal eşleştirmesi artık temizle() içinde
+    RES["temizleme"] = log.to_dict(orient="records")
     inv = df.groupby(["CustomerID", "Invoice"]).agg(tarih=("InvoiceDate", "min"), tutar=("TotalPrice", "sum")).reset_index()
     return df, inv, iade
 
 
 def ozellik_uret(df, inv, iade, kesit, ufuk):
+    """Kesit tarihindeki müşteri öznitelikleri + etiket (önbellekli)."""
+    k = (pd.Timestamp(kesit), ufuk)
+    if k not in _ONBELLEK:
+        _ONBELLEK[k] = _ozellik_uret(df, inv, iade, kesit, ufuk)
+    return _ONBELLEK[k].copy()
+
+
+def _ozellik_uret(df, inv, iade, kesit, ufuk):
     """Kesit tarihindeki müşteri öznitelikleri + etiket. Öznitelikler yalnızca kesit ÖNCESİ veriyle üretilir."""
     kesit = pd.Timestamp(kesit)
     i0 = inv[inv["tarih"] < kesit]
@@ -171,6 +167,11 @@ def modeller():
     }
 
 
+def kalibre_lr():
+    """Lojistik regresyon + izotonik kalibrasyon (3 katlı). Dengeli sınıf ağırlığının kaydırdığı olasılıkları gerçek sıklığa çeker."""
+    return CalibratedClassifierCV(modeller()["Lojistik Regresyon"], method="isotonic", cv=3)
+
+
 def egit(ad, m, X, y):
     if ad == "Gradyan Artırma":
         m.fit(X, y, sample_weight=compute_sample_weight("balanced", y))
@@ -230,10 +231,30 @@ def calistir(df, inv, iade, ufuk, out=None, ayrintili=True):
     abl = pd.DataFrame(abl).T
 
     # ---------- özellik önemi (en iyi PR-AUC'lu model, permütasyon) ----------
-    en_iyi = tablo.drop("Yenilik kuralı")["PR-AUC"].astype(float).idxmax()
+    en_iyi = SECILEN
     m_best, p_best = skorlar[en_iyi]
     pi = permutation_importance(m_best, te[tam], te["terk"], scoring="average_precision", n_repeats=5, random_state=SEED, n_jobs=-1)
     onem = pd.DataFrame({"Öznitelik": tam, "Önem (PR-AUC düşüşü)": pi.importances_mean, "Std": pi.importances_std}).sort_values("Önem (PR-AUC düşüşü)", ascending=False)
+
+    # ---------- olasılık kalibrasyonu ----------
+    m_cal = kalibre_lr().fit(tr[tam], tr["terk"])
+    p_cal = m_cal.predict_proba(te[tam])[:, 1]
+    kal_rows, guv = [], []
+    for ad_, p in (("Ham (dengeli ağırlık)", p_best), ("İzotonik kalibrasyon", p_cal)):
+        b = pd.qcut(pd.Series(p).rank(method="first"), 10, labels=False)
+        g = pd.DataFrame({"p": p, "y": te["terk"].values, "b": b}).groupby("b").agg(tahmin=("p", "mean"), gercek=("y", "mean"), n=("y", "size"))
+        ece = float((g["n"] * (g["tahmin"] - g["gercek"]).abs()).sum() / g["n"].sum())
+        kal_rows.append({"Model": ad_, "Brier skoru": brier_score_loss(te["terk"], p), "Beklenen kalibrasyon hatası": ece,
+                         "Ortalama tahmin": float(np.mean(p)), "Gerçek terk oranı": float(te["terk"].mean()),
+                         "ROC-AUC": roc_auc_score(te["terk"], p), "Yüksek risk (≥0,70) payı": float(np.mean(p >= 0.70))})
+        g["Model"] = ad_; guv.append(g)
+    kal = pd.DataFrame(kal_rows).set_index("Model"); guv = pd.concat(guv)
+    # Kalibrasyon test döneminde hatayı azaltıyorsa kullanılır; aksi halde ham model korunur
+    kalibre_kullan = bool(kal.loc["İzotonik kalibrasyon", "Beklenen kalibrasyon hatası"] < kal.loc["Ham (dengeli ağırlık)", "Beklenen kalibrasyon hatası"])
+    if kalibre_kullan:
+        p_best = p_cal; m_best = m_cal
+    model_adi = SECILEN + (" (izotonik kalibrasyon)" if kalibre_kullan else " (dengeli sınıf ağırlığı, kalibrasyonsuz)")
+    RES["secilen_model_adi"] = model_adi; RES["kalibrasyon_kullanildi"] = kalibre_kullan
 
     # ---------- segmentlere göre terk ----------
     ad_map = segment_adlari(te, te["seg"].values)
@@ -250,12 +271,15 @@ def calistir(df, inv, iade, ufuk, out=None, ayrintili=True):
         seg.round(3).to_csv(os.path.join(out, "09_terk_segment.csv"), encoding="utf-8-sig")
         te[["CustomerID", "Segment", "yenilik", "siklik", "parasal", "terk", "risk"]].sort_values("risk", ascending=False).to_csv(
             os.path.join(out, "musteri_risk_skorlari.csv"), index=False, encoding="utf-8-sig")
-        try:
-            import joblib
-            joblib.dump({"model": m_best, "ozellikler": tam, "segment_scaler": sc, "segment_kmeans": km, "ufuk": ufuk, "model_adi": en_iyi},
-                        os.path.join(out, "terk_modeli.joblib"))
-        except Exception as e:
-            print("joblib kaydı atlandı:", e)
+        kal.round(4).to_csv(os.path.join(out, "17_kalibrasyon.csv"), encoding="utf-8-sig")
+        guv.round(4).to_csv(os.path.join(out, "17b_guvenilirlik.csv"), encoding="utf-8-sig")
+        fig, ax = plt.subplots(figsize=(3.6, 3.2))
+        ax.plot([0, 1], [0, 1], color="#BFBFBF", lw=.8, ls="--")
+        for ad_, r_ in (("Ham (dengeli ağırlık)", "#C0722B"), ("İzotonik kalibrasyon", "#1F4E79")):
+            g = guv[guv["Model"] == ad_]; ax.plot(g["tahmin"], g["gercek"], "o-", color=r_, lw=1.3, ms=3.5, label=ad_)
+        ax.set_xlabel("Ortalama tahmin edilen olasılık"); ax.set_ylabel("Gerçekleşen terk oranı")
+        ax.set_xlim(0, 1); ax.set_ylim(0, 1); ax.legend(fontsize=7, frameon=False, loc="upper left")
+        kaydet(fig, out, "fig_11_kalibrasyon.png")
         # grafikler
         fig, ax = plt.subplots(1, 2, figsize=(6.6, 3.0))
         for ad, (m, p) in list(skorlar.items()) + [("Yenilik kuralı", (None, p_kural.values))]:
@@ -280,7 +304,8 @@ def calistir(df, inv, iade, ufuk, out=None, ayrintili=True):
         ax.set_ylabel("Terk oranı (%)"); ax.set_ylim(0, 105); ax.grid(axis="x", visible=False)
         kaydet(fig, out, "fig_9_segment_terk.png")
     bilgi["en_iyi_model"] = en_iyi
-    ic = {"ad_map": ad_map, "m_best": m_best, "tam": tam, "te": te, "kesitler": kesitler, "en_iyi": en_iyi}
+    RES["kalibrasyon"] = kal.round(4).reset_index().to_dict(orient="records")
+    ic = {"kalibre": kalibre_kullan, "model_adi": model_adi, "ad_map": ad_map, "m_best": m_best, "tam": tam, "te": te, "kesitler": kesitler, "en_iyi": en_iyi}
     return bilgi, tablo, abl, onem, seg, ic
 
 
@@ -376,9 +401,10 @@ def karar_katmani(df, inv, iade, ufuk, ic, out):
     tr["seg"] = segment_ata(tr, sc, km); gu["seg"] = segment_ata(gu, sc, km)
     for d in (tr, gu):
         for s_ in range(4): d["seg_%d" % s_] = (d["seg"] == s_).astype(int)
-    m = egit(ic["en_iyi"], modeller()[ic["en_iyi"]], tr[ic["tam"]], tr["terk"])
+    m = (kalibre_lr() if ic["kalibre"] else modeller()[SECILEN]).fit(tr[ic["tam"]], tr["terk"])
     gu["risk"] = m.predict_proba(gu[ic["tam"]])[:, 1]
-    gu["Segment"] = gu["seg"].map(segment_adlari(gu, gu["seg"].values))
+    gu_adlar = segment_adlari(gu, gu["seg"].values)
+    gu["Segment"] = gu["seg"].map(gu_adlar)
     gu["deger"] = gu["CustomerID"].map(deger_hesapla(inv, bugun)).fillna(0)
     gu["beklenen_kayip"] = gu["risk"] * gu["deger"]
     gu["aksiyon"], gu["risk_duzeyi"], gu["deger_duzeyi"], q80, q50 = aksiyon_ata(gu)
@@ -406,6 +432,26 @@ def karar_katmani(df, inv, iade, ufuk, ic, out):
     matris.to_csv(os.path.join(out, "14_risk_deger_matrisi.csv"), encoding="utf-8-sig")
     segk.round(2).to_csv(os.path.join(out, "15_guncel_segment_risk.csv"), encoding="utf-8-sig")
     liste.round(4).to_csv(os.path.join(out, "oncelik_listesi.csv"), index=False, encoding="utf-8-sig")
+    # panel/veritabanı için: güncel öznitelikler ve aylık harcama geçmişi
+    gu[["CustomerID"] + ic["tam"] + ["seg"]].to_csv(os.path.join(out, "guncel_ozellikler.csv"), index=False, encoding="utf-8-sig")
+    ay = df[df["CustomerID"].isin(gu["CustomerID"])].assign(ay=lambda x: x["InvoiceDate"].dt.to_period("M").astype(str))
+    ay = ay.groupby(["CustomerID", "ay"]).agg(harcama=("TotalPrice", "sum"), fatura=("Invoice", "nunique")).reset_index()
+    ay.round(2).to_csv(os.path.join(out, "musteri_aylik.csv"), index=False, encoding="utf-8-sig")
+    try:
+        import joblib
+        joblib.dump({"model": m, "ozellikler": ic["tam"], "segment_scaler": sc, "segment_kmeans": km,
+                     "segment_adlari": {int(k): v for k, v in gu_adlar.items()}, "ufuk": ufuk, "model_adi": ic["model_adi"],
+                     "puanlama_tarihi": str(bugun.date()), "egitim_kesit_sayisi": len(kes), "egitim_satir": int(len(tr))},
+                    os.path.join(out, "terk_modeli.joblib"))
+    except Exception as e:
+        print("joblib kaydı atlandı:", e)
+    # Sürümden bağımsız taşınabilir model (API bunu kullanır): standartlaştırma + lojistik regresyon katsayıları
+    if not ic["kalibre"]:
+        scl, lr = m.named_steps["standardscaler"], m.named_steps["logisticregression"]
+        json.dump({"model_adi": ic["model_adi"], "ozellikler": ic["tam"], "ortalama": scl.mean_.tolist(), "olcek": scl.scale_.tolist(),
+                   "katsayi": lr.coef_[0].tolist(), "sabit": float(lr.intercept_[0]), "puanlama_tarihi": str(bugun.date()),
+                   "segment_adlari": {int(k): v for k, v in gu_adlar.items()}},
+                  open(os.path.join(out, "terk_modeli.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     x = np.arange(1, n + 1) / n * 100
     fig, ax = plt.subplots(1, 2, figsize=(6.6, 3.0))
@@ -420,6 +466,29 @@ def karar_katmani(df, inv, iade, ufuk, ic, out):
     ax[1].set_title("Bütçe simülasyonu (başarı %%%d, £%d/müşteri)" % (BASARI_ORANI * 100, TEMAS_MALIYETI), fontsize=8.5)
     kaydet(fig, out, "fig_10_karar_katmani.png")
     return R, strat, duyar, aks, matris, segk
+
+
+def kayan_degerlendirme(df, inv, iade, ufuk, out, n_test=4):
+    """Son n_test aylık kesitin her biri ayrı test dönemi; her biri için yalnızca etiket penceresi o kesitten önce biten kesitlerle eğitim."""
+    kes = kesit_listesi(df, ufuk); rows = []
+    for test_k in kes[-n_test:]:
+        egt = [k for k in kes if k + pd.Timedelta(days=ufuk) <= test_k]
+        tr = pd.concat([ozellik_uret(df, inv, iade, k, ufuk) for k in egt], ignore_index=True)
+        te = ozellik_uret(df, inv, iade, test_k, ufuk)
+        sc, km = segment_modeli(tr); tr["seg"] = segment_ata(tr, sc, km); te["seg"] = segment_ata(te, sc, km)
+        for d in (tr, te):
+            for s in range(4): d["seg_%d" % s] = (d["seg"] == s).astype(int)
+        tam = ONEMLI_RFM + EK + ["seg_%d" % s for s in range(4)]
+        r = {"Test kesiti": str(test_k.date()), "Eğitim kesiti": len(egt), "Test müşterisi": len(te), "Terk oranı": te["terk"].mean()}
+        for ad in ("Lojistik Regresyon", "Gradyan Artırma"):
+            p = egit(ad, modeller()[ad], tr[tam], tr["terk"]).predict_proba(te[tam])[:, 1]
+            r["ROC-AUC " + ad] = roc_auc_score(te["terk"], p); r["PR-AUC " + ad] = average_precision_score(te["terk"], p)
+        pk = te["yenilik"].values
+        r["ROC-AUC Yenilik kuralı"] = roc_auc_score(te["terk"], pk); r["PR-AUC Yenilik kuralı"] = average_precision_score(te["terk"], pk)
+        rows.append(r); print("  kesit", r["Test kesiti"], "tamam")
+    d = pd.DataFrame(rows)
+    d.round(4).to_csv(os.path.join(out, "16_kayan_degerlendirme.csv"), index=False, encoding="utf-8-sig")
+    return d
 
 
 def main():
@@ -454,6 +523,11 @@ def main():
     RES.update({"karar": K, "strateji": strat.round(3).reset_index().to_dict(orient="records"),
                 "butce": duyar.round(3).to_dict(orient="records"), "aksiyon": aks.round(2).reset_index().to_dict(orient="records"),
                 "matris": matris.to_dict(), "guncel_segment": segk.round(2).reset_index().to_dict(orient="records")})
+
+    print("\nKayan pencereyle değerlendirme (son 4 aylık kesit)...")
+    kd = kayan_degerlendirme(df, inv, iade, a.ufuk, a.out)
+    print(kd.round(3).to_string(index=False))
+    RES["kayan_degerlendirme"] = kd.round(4).to_dict(orient="records")
 
     if a.duyarlilik:
         rows = []

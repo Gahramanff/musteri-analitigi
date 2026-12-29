@@ -74,6 +74,19 @@ def oku(yol):
 # ---------- 2. temizleme ----------
 NON_PRODUCT = ["POST", "D", "M", "BANK CHARGES", "AMAZONFEE", "DOT", "CRUK", "S", "B", "ADJUST", "ADJUST2", "TEST001", "TEST002"]
 
+def iptal_eslestir(ham):
+    """İptal faturası satırını (C...) aynı müşteri, ürün ve miktardaki, iptalden önceki en son satın alma satırıyla eşleştirir.
+    Eşleşen satın alma satırları gerçekleşmemiş satıştır; çıkarılmazsa müşteri değeri şişer (ör. 80.995 adetlik iptal edilmiş sipariş)."""
+    h = ham[ham["CustomerID"].notna()].copy()
+    c = h[h["Invoice"].str.startswith("C") & (h["Quantity"] < 0)][["CustomerID", "StockCode", "Quantity", "InvoiceDate"]].copy()
+    c["Quantity"] = -c["Quantity"]; c = c.rename(columns={"InvoiceDate": "iptal_tarihi"})
+    p = h[~h["Invoice"].str.startswith("C") & (h["Quantity"] > 0)][["CustomerID", "StockCode", "Quantity", "InvoiceDate"]].reset_index()
+    m = c.reset_index(names="cidx").merge(p, on=["CustomerID", "StockCode", "Quantity"])
+    m = m[m["InvoiceDate"] <= m["iptal_tarihi"]].sort_values("InvoiceDate")
+    m = m.groupby("cidx").tail(1)                                   # her iptal için en son satın alma
+    return m["index"].drop_duplicates().tolist()
+
+
 def temizle(df):
     log = []
     def adim(ad, d_once, d_sonra):
@@ -86,7 +99,9 @@ def temizle(df):
 
     d = df.drop_duplicates(); adim("Yinelenen satırlar", df, d); df = d
     d = df.dropna(subset=["CustomerID"]); adim("Müşteri numarası eksik kayıtlar", df, d); df = d
+    eslesen = iptal_eslestir(df)           # iptal faturalarıyla eşleşen satın alma satırları (C satırları silinmeden önce bulunur)
     d = df[~df["Invoice"].str.startswith("C")]; adim("İptal faturaları (C ile başlayan)", df, d); df = d
+    d = df.drop(index=eslesen, errors="ignore"); adim("İptal edilmiş siparişin satın alma satırı", df, d); df = d
     d = df[df["Quantity"] > 0]; adim("Miktarı sıfır/negatif satırlar", df, d); df = d
     d = df[df["Price"] > 0]; adim("Birim fiyatı sıfır/negatif satırlar", df, d); df = d
     d = df[~df["StockCode"].str.upper().isin(NON_PRODUCT)]; adim("Ürün dışı kodlar (posta, banka ücreti vb.)", df, d); df = d

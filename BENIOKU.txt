@@ -1,0 +1,34 @@
+VERİ ODAKLI MÜŞTERİ ANALİTİĞİ TASARIMI
+Elmir Gahramanov - B231210553 - BSM 401
+Danışman: Doç. Dr. Serap Çakar Kaman
+
+HIZLI BAŞLANGIÇ (Windows)
+  baslat.bat dosyasına çift tıklayın. Betik paketleri kurar, veritabanını yükler, sunucuyu açar
+  ve paneli tarayıcıda gösterir:  http://127.0.0.1:8000
+  API belgeleri (Swagger):          http://127.0.0.1:8000/docs   (internet bağlantısı gerekir)
+
+VERİ SETİ
+  Online Retail II (UCI Machine Learning Repository) - boyutu nedeniyle pakete eklenmemiştir.
+  İndirme: https://archive.ics.uci.edu/dataset/502/online+retail+ii
+  Analizi yeniden çalıştırmak için online_retail_II.xlsx bu klasöre konmalıdır.
+  cikti/ ve cikti_terk/ klasörleri hazır geldiği için panel veri olmadan da açılır.
+
+ELLE ÇALIŞTIRMA
+  pip install -r requirements.txt
+  python rfm_analiz.py --input online_retail_II.xlsx --out cikti --k 4                 (temizleme, RFM, segmentasyon)
+  python terk_modeli.py --input online_retail_II.xlsx --out cikti_terk --duyarlilik    (terk modeli, karar katmanı)
+  python veri_yukle.py                                                                  (çıktıları veritabanına yükler)
+  uvicorn api:app --port 8000                                                           (API + panel)
+
+VERİTABANI
+  Varsayılan: klasörde musteri_analitigi.db (SQLite, kurulum gerektirmez).
+  PostgreSQL için, veri_yukle.py ve uvicorn'dan önce:
+    set DATABASE_URL=postgresql+psycopg2://KULLANICI:SIFRE@localhost:5432/musteri_analitigi
+
+DOSYALAR
+  rfm_analiz.py      Veri temizleme (iptal eşleştirmesi dahil), RFM, K-Means segmentasyonu
+  terk_modeli.py     Terk modeli, kayan pencere değerlendirmesi, kalibrasyon, karar katmanı
+  veritabani.py      Tablo şeması (SQLAlchemy)
+  veri_yukle.py      Analiz çıktılarını veritabanına yükler
+  api.py             FastAPI servisi; panelin derlenmiş dosyalarını da sunar
+  panel/             React paneli (src: kaynak kod, dist: derlenmiş hali). Geliştirme: cd panel, npm install, npm run dev
