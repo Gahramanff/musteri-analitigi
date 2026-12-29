@@ -218,9 +218,11 @@ def isimlendir(prof):
     k = len(prof)
     genel_r = (prof["Recency"] * prof["Musteri"]).sum() / prof["Musteri"].sum()
     adlar = {}
+    orta = sorted([i for i, s_ in sira.items() if 1 < s_ < k], key=lambda i: prof.loc[i, "Recency"])
     for idx, s_ in sira.items():
         if s_ == 1: adlar[idx] = "Şampiyonlar"
         elif s_ == k: adlar[idx] = "Kaybedilmiş müşteriler"
+        elif len(orta) == 2: adlar[idx] = "Gelişen müşteriler" if idx == orta[0] else "Risk altındaki müşteriler"
         elif prof.loc[idx, "Recency"] <= genel_r: adlar[idx] = "Gelişen müşteriler"
         else: adlar[idx] = "Risk altındaki müşteriler"
     return adlar

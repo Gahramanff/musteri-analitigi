@@ -18,7 +18,8 @@ from veritabani import engine, musteri, musteri_ozellik, musteri_aylik, rfm_segm
 
 app = FastAPI(title="Müşteri Analitiği API", version="1.0",
               description="RFM segmentasyonu, terk tahmini ve karar destek katmanı. BSM 401 – Elmir Gahramanov")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# Panel API ile aynı adresten sunulur; yalnızca geliştirme sunucusuna (Vite, 5173) izin verilir
+app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"], allow_methods=["GET", "POST"], allow_headers=["Content-Type"])
 
 MODEL_JSON = os.path.join(KOK, "cikti_terk", "terk_modeli.json")      # sürümden bağımsız (tercih edilir)
 MODEL_YOLU = os.path.join(KOK, "cikti_terk", "terk_modeli.joblib")
@@ -205,5 +206,8 @@ if os.path.isdir(DIST):
     def panel(yol: str):
         if yol.startswith("api/"):
             raise HTTPException(404, "Böyle bir API uç noktası yok")
-        f = os.path.join(DIST, yol)
-        return FileResponse(f if yol and os.path.isfile(f) else os.path.join(DIST, "index.html"))
+        kok = os.path.realpath(DIST)
+        f = os.path.realpath(os.path.join(kok, yol))
+        if os.path.commonpath([kok, f]) != kok:          # dizin dışına çıkma (path traversal) girişimi
+            raise HTTPException(404, "Bulunamadı")
+        return FileResponse(f if yol and os.path.isfile(f) else os.path.join(kok, "index.html"))
