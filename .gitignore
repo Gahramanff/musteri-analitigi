@@ -1,0 +1,6 @@
+online_retail_II.xlsx
+*.zip
+musteri_analitigi.db
+__pycache__/
+panel/node_modules/
+ham.csv
